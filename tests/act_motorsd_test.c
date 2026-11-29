@@ -26,6 +26,7 @@
 #include <majestic/log.h>
 
 extern const Actuator act_motorsd;
+bool act_motorsd_test_holding_count(void);
 
 static char cfg_port[108];
 static int cfg_frame_w = 1060;
@@ -379,6 +380,29 @@ TEST queue_preserves_stop_and_preempts_focus_and_avoids_move_retry(void) {
     const char *p_rem = p_diag ? strstr(p_diag, "\"up\"") : NULL;
     ASSERT(p_diag != NULL && p_rem != NULL);
     ASSERT(strstr(p_diag, "\"duration_ms\":300") != NULL);
+    seen_ops[0] = '\0';
+    pthread_mutex_unlock(&test_mu);
+
+    /* The partner arrives after the worker has already taken the first count
+     * (a second core gets there first): it still joins, as diagonal plus
+     * remainder, rather than going out single-axis and interrupting it. */
+    ASSERT(act_motorsd.move_steps(PTZ_LEFT, 40, 0));
+    /* Only once the worker holds it: before that, the queue-time merge would
+     * join the two and this would test nothing new. */
+    bool holding = false;
+    for (int i = 0; i < 200 && !holding; i++) {
+        holding = act_motorsd_test_holding_count();
+        if (!holding) usleep(1000);
+    }
+    ASSERT(holding);
+    ASSERT(act_motorsd.move_steps(PTZ_DOWN, 25, 0));
+    ASSERT(wait_for_op("\"duration_ms\":150"));
+    pthread_mutex_lock(&test_mu);
+    const char *p_ld = strstr(seen_ops, "\"downleft\"");
+    ASSERT(p_ld != NULL);
+    ASSERT(strstr(p_ld, "\"duration_ms\":250") != NULL);
+    ASSERT(strstr(seen_ops, "\"down\"") == NULL);   /* never single-axis */
+    ASSERT(strstr(p_ld, "\"left\"") != NULL);       /* the remainder follows */
     seen_ops[0] = '\0';
     pthread_mutex_unlock(&test_mu);
 
