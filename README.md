@@ -206,6 +206,77 @@ travel, so FAR or the away zoom is refused until a seek has found the origin. Th
 at the end of every move (`ms41908: zoom at N of M ...`), which is how a lens's
 travel is measured on the camera.
 
+A board other than the Hi3516A one describes itself in `/etc/ms41908.conf`, one
+`key=value` per line, each at most 1022 characters. Without the file nothing changes.
+A figure in the file takes precedence over the `ptz.lens*` setting for it, and those
+settings still supply anything the file leaves out. The WebUI still shows such a
+setting, so the log says at every open which ones the file overrides, with both values.
+
+| Key | Default | |
+|---|---|---|
+| `spidev` | `/dev/spidev1.0` | the chip's SPI device |
+| `spi_mode`, `spi_hz` | 0, 5000000 | clock polarity and phase (0..3) and rate; LSB first and chip select high are always set |
+| `hisilicon` | 1 | the Hi3516A pinmux, chip-enable GPIO, VD_FZ GPIO and done interrupt, through `/dev/mem` |
+| `strobe_gpio` | none | with `hisilicon=0`: the sysfs GPIO number of VD_FZ, exported if needed |
+| `zoom_units`, `focus_units` | 4 | PSUM units per counted step (the gear ratio); a burst never exceeds 255 units |
+| `zoom_reverse`, `focus_reverse` | 0 | the motor's direction bit is wired the other way |
+| `zoom_travel`, `focus_travel` | `ptz.lens*Steps` | steps from stop to stop |
+| `zoom_home`, `focus_home` | tele, near | which end the home stop (position 0) is |
+| `zoom_mag` | `ptz.lensZoomMax` | magnification at the tele end |
+| `swap`, `home` | `ptz.lensSwap`, `ptz.lensHome` | as those settings |
+| `stop_clear` | 100 | steps a move stays off the home stop |
+| `wait_stream` | 1 | hold every move until the focus statistic reads |
+| `autofocus` | 1 | 0: book no autofocus pass after a zoom (`/autofocus` still runs one) |
+| `track` | none | zoom-to-focus table, `zoom:focus,...` in steps from the home stops, zoom ascending |
+| `zoom_out_overshoot` | 0 | steps a zoom-out is carried on past where it stops and brought back, to take up the zoom gear's slack; 0 is off |
+
+With a `track` table, focus follows every zoom along the table (straight lines
+between its points, flat past its ends), on the same VD_FZ pulses as the zoom. A
+focus move by hand or by an autofocus pass sets how far off the curve focus sits, and
+later zooms keep that distance. After homing with no saved focus, focus goes onto the
+curve.
+
+Focus moves on the zoom's own pulses, up to one burst of focus steps for each burst
+of zoom steps. Where the curve is steeper than that, focus falls behind while the zoom
+moves and catches up after it stops; on the steep part of a curve the catching up can
+take a few seconds. With `focus_units=20` a focus burst is 12 steps and a zoom burst
+with `zoom_units=16` is 15, so any stretch of the curve that moves focus more than 12
+steps for 15 of zoom lags. A focus command preempts the catching up.
+
+The zoom gear has slack, so after a zoom-out the lens sits more tele than its count,
+while the table was measured approaching each point from the wide side. With
+`zoom_out_overshoot` the end of a zoom-out carries on wide that many steps and comes
+back tele as many, all inside the one move, so the zoom comes to rest approached from
+wide. Set it above the slack. Near the wide end the zoom-out carries on only as far as
+there is room, and a zoom-out that ends at the wide end comes back by nothing. Any
+command while it carries on or comes back ends it where it is.
+
+This example is an NT98566 camera with an AN41908 on SPI 1, VD_FZ on GPIO 227 and no
+done signal. The travels, the magnification and the table were measured on its lens,
+the table for a subject 3 m away, approaching each point from the wide side. Its zoom
+gear has about 25 steps of slack, which the overshoot of 40 takes up.
+
+```
+spidev=/dev/spidev1.0
+spi_mode=3
+spi_hz=4000000
+hisilicon=0
+strobe_gpio=227
+zoom_units=16
+focus_units=20
+zoom_reverse=1
+zoom_travel=1044
+focus_travel=1290
+zoom_home=wide
+zoom_mag=1.88
+home=1
+stop_clear=8
+wait_stream=0
+autofocus=0
+track=8:872,158:659,308:450,443:313,593:208,750:133,900:92,1044:67
+zoom_out_overshoot=40
+```
+
 Focus-value support on other SoCs (Ingenic T31 has the metric) widens where the
 plugin is useful.
 
