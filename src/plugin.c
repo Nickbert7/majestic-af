@@ -61,6 +61,15 @@ static const char *do_ptz(const char *val) {
     if (!*val) {
         return motion_describe(ptz_caps, sizeof ptz_caps);
     }
+    // Not a verb of the wire's (proto.c), so it is taken before the parse,
+    // which would refuse it. It takes no duration or speed.
+    if (!strcmp(val, "calibrate")) {
+        switch (af_ptz_calibrate()) {
+        case MOTION_CALIBRATE_RUNNING:     return "calibrating";
+        case MOTION_CALIBRATE_UNAVAILABLE: return "unavailable";
+        default:                           return NULL;
+        }
+    }
 
     PtzCommand c;
     if (!ptz_command_parse(val, &c)) {
@@ -113,7 +122,15 @@ const char *af_plugin_call(const char *cmd, const char *val) {
         if (!strcmp(val, "settle")) {
             return map_trigger(af_trigger(true));
         }
-        if (!strcmp(val, "daynight")) {       // the core's day/night switch (af_book_daynight)
+        if (!strcmp(val, "cancel")) {
+            int r = af_cancel_pass();
+            return r == 0 ? "cancelled" : r == 1 ? "idle" : "unavailable";
+        }
+        // The core's night mode switched, and which way: the filter follows on
+        // an actuator that drives it (motion_follow_night), and the lens refocuses
+        // in the new light (af_book_daynight).
+        if (!strcmp(val, "daynight:day") || !strcmp(val, "daynight:night")) {
+            motion_follow_night(!strcmp(val, "daynight:night"));
             return af_book_daynight();
         }
         return NULL;
@@ -135,6 +152,29 @@ const char *af_plugin_call(const char *cmd, const char *val) {
             return "unavailable";
         }
         snprintf(ptz_reply, sizeof ptz_reply, "moving %s", ptz_verb_name(c.verb));
+        return ptz_reply;
+    }
+
+    // "": where the pan/tilt head is, offered as `position=1` on the capability
+    // line where it can say: "pan=<p> tilt=<t>", -1..1 each, an axis it cannot
+    // vouch for left out, "unknown" for neither. It never moves anything.
+    if (!strcmp(cmd, "ptzpos")) {
+        if (*val) {
+            return NULL;
+        }
+        double pan = 0, tilt = 0;
+        bool pk = false, tk = false;
+        if (!af_ptz_position(&pan, &tilt, &pk, &tk)) {
+            return "unknown";
+        }
+        int used = pk ? snprintf(ptz_reply, sizeof ptz_reply, "pan=%.4f", pan) : 0;
+        if (used < 0) {
+            used = 0;
+        }
+        if (tk) {
+            snprintf(ptz_reply + used, sizeof ptz_reply - (size_t)used, "%stilt=%.4f",
+                     used ? " " : "", tilt);
+        }
         return ptz_reply;
     }
 

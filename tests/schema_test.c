@@ -8,12 +8,16 @@
 
 #include "schema.h"
 
-// src/actuator.c's table points at the three backends; the test links the
+// src/actuator.c's table points at the backends; the test links the
 // table, not the drivers.
 const Actuator act_uart = {.name = "pelco"};
 Actuator act_ms41908 = {.name = "ms41908"};
 const Actuator act_gpiostep = {.name = "gpiostep"};
 const Actuator act_visca = {.name = "visca"};
+#ifdef HAVE_ACT_MOTORSD
+const Actuator act_motorsd = {.name = "motorsd"};
+#endif
+const Actuator act_ms32006 = {.name = "ms32006"};
 
 static const ActuatorChoice two[] = {
     {"pelco-xm", "XiongMai lens MCU (UART)"},
@@ -83,7 +87,7 @@ TEST the_head_key_is_a_whole_plugin_key(void) {
     ASSERT(strstr(h, "\"type\":\"string\"") != NULL);
     ASSERT(strstr(h, "\"default\":\"none\"") != NULL);
     ASSERT(strstr(h, "\"title\":\"Pan/tilt head\"") != NULL);
-    ASSERT(strstr(h, "\"enum\":[\"none\",\"pelco-d\"]") != NULL);
+    ASSERT(strstr(h, "\"enum\":[\"none\",\"pelco-d\",\"ms32006\"]") != NULL);
     ASSERT_STR_EQ("none", actuator_head_choice(0)->name);
     ASSERT(strstr(buf, "\"panInvert\":{\"type\":\"boolean\",\"default\":false,") != NULL);
     ASSERT(strstr(buf, "\"tiltInvert\":{\"type\":\"boolean\",\"default\":false,") != NULL);
@@ -92,10 +96,24 @@ TEST the_head_key_is_a_whole_plugin_key(void) {
     ASSERT(strstr(buf, "\"headBaud\":{\"type\":\"integer\",\"default\":0,") != NULL);
     ASSERT(strstr(buf, "\"rs485Pin\":{\"type\":\"integer\",\"default\":-1,"));
     ASSERT(strstr(buf, "\"presetMs\":{\"type\":\"integer\",\"default\":4000,") != NULL);
+    ASSERT(strstr(buf, "\"afAlgorithm\":{\"type\":\"string\",\"default\":\"af2\",") != NULL);
+    ASSERT(strstr(buf, "\"frameWidth\":{\"type\":\"integer\",\"default\":0,") != NULL);
+    ASSERT(strstr(buf, "\"frameHeight\":{\"type\":\"integer\",\"default\":0,") != NULL);
     // The object closes: the head is the last key, then properties, then the whole.
     size_t len = strlen(buf);
     ASSERT_EQ('}', buf[len - 1]);
     ASSERT_EQ('}', buf[len - 2]);
+    PASS();
+}
+
+// The lens settings' defaults are printed from the backend's constants, which
+// it also compares each setting with, so the bytes are pinned here.
+TEST lens_defaults_are_the_backends_constants(void) {
+    static char buf[SCHEMA_MAX];
+    ASSERT(schema_write(buf, sizeof buf, actuator_choice, actuator_head_choice));
+    ASSERT(strstr(buf, "\"lensZoomSteps\":{\"type\":\"integer\",\"default\":2610,") != NULL);
+    ASSERT(strstr(buf, "\"lensFocusSteps\":{\"type\":\"integer\",\"default\":1280,") != NULL);
+    ASSERT(strstr(buf, "\"lensZoomMax\":{\"type\":\"integer\",\"default\":16,") != NULL);
     PASS();
 }
 
@@ -184,6 +202,7 @@ SUITE(schema_suite) {
     RUN_TEST(a_buffer_too_small_says_nothing);
     RUN_TEST(an_empty_list_is_still_an_object);
     RUN_TEST(the_head_key_is_a_whole_plugin_key);
+    RUN_TEST(lens_defaults_are_the_backends_constants);
     RUN_TEST(no_head_unless_one_is_named);
     RUN_TEST(a_pelco_d_head_beside_an_spi_lens);
     RUN_TEST(a_head_the_lens_cannot_have_is_refused_with_a_reason);

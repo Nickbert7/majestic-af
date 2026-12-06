@@ -3,6 +3,8 @@
 
 #include "schema.h"
 
+#include "act_ms41908.h"
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -85,8 +87,8 @@ bool schema_write(char *buf, size_t cap,
         put_choices(&o, head);
         put(&o, ",\"help\":\"A pan/tilt base on its own wire, beside the lens "
                 "named above: pan and tilt go to it, zoom and focus to the lens. "
-                "It uses the serial port, speed and address set here, or the "
-                "head port below.\"}");
+                "A serial head uses the serial port, speed and address set here, "
+                "or the head port below.\"}");
         // Where the head is when it is not on ptz.port (act_uart.c, uart_open).
         put(&o, ",\"headPort\":{\"type\":\"string\",\"default\":\"\","
                 "\"title\":\"Head port\",\"help\":\"The head's own port, when "
@@ -130,18 +132,20 @@ bool schema_write(char *buf, size_t cap,
                 "swing between two presets.\"}");
         // The MS41908M lens's geometry (act_ms41908.c, ms_lens_from_config). The
         // defaults are the 16x LH13 lens's, so a board that sets none is as before.
-        put(&o, ",\"lensZoomSteps\":{\"type\":\"integer\",\"default\":2610,"
+        // They come from the backend's constants because it compares each setting
+        // with its default to tell what the owner set.
+        put(&o, ",\"lensZoomSteps\":{\"type\":\"integer\",\"default\":%d,"
                 "\"minimum\":200,\"maximum\":20000,\"title\":\"Lens zoom travel\","
                 "\"x-unit\":\"steps\",\"help\":\"MS41908 lens only: zoom microsteps "
-                "from one end stop to the other.\"}");
-        put(&o, ",\"lensFocusSteps\":{\"type\":\"integer\",\"default\":1280,"
+                "from one end stop to the other.\"}", MS_ZOOM_MAX);
+        put(&o, ",\"lensFocusSteps\":{\"type\":\"integer\",\"default\":%d,"
                 "\"minimum\":200,\"maximum\":20000,\"title\":\"Lens focus travel\","
                 "\"x-unit\":\"steps\",\"help\":\"MS41908 lens only: focus microsteps "
-                "from one end stop to the other.\"}");
-        put(&o, ",\"lensZoomMax\":{\"type\":\"integer\",\"default\":16,"
+                "from one end stop to the other.\"}", MS_FOCUS_MAX);
+        put(&o, ",\"lensZoomMax\":{\"type\":\"integer\",\"default\":%d,"
                 "\"minimum\":2,\"maximum\":60,\"title\":\"Lens zoom ratio\","
                 "\"x-unit\":\"x\",\"help\":\"MS41908 lens only: the magnification "
-                "at the tele end.\"}");
+                "at the tele end.\"}", (int)MS_MAG_MAX);
         put(&o, ",\"lensZoomReversed\":{\"type\":\"boolean\",\"default\":false,"
                 "\"title\":\"Lens zoom reversed\",\"help\":\"MS41908 lens only: the "
                 "zoom motor's home stop is the wide end, not the tele end.\"}");
@@ -152,6 +156,32 @@ bool schema_write(char *buf, size_t cap,
                 "\"title\":\"Home the lens at start\",\"help\":\"MS41908 lens only: "
                 "drive zoom and focus into their end stops when the lens opens, then "
                 "zoom back to where it was, so no position is ever a guess.\"}");
+        put(&o, ",\"afAlgorithm\":{\"type\":\"string\",\"default\":\"af2\","
+                "\"enum\":[\"af2\",\"blind_seek\"],\"x-enum-titles\":{"
+                "\"af2\":\"AF2 bounded search\","
+                "\"blind_seek\":\"Blind seek (multi-peak tournament)\"},"
+                "\"title\":\"Autofocus algorithm\",\"help\":\"Focus search method for "
+                "continuous or timed-pulse lenses without position feedback.\"}");
+        put(&o, ",\"afFast\":{\"type\":\"boolean\",\"default\":false,"
+                "\"title\":\"Fast autofocus\",\"help\":\"Blind seek only: skip the "
+                "reverse sweep and multi-peak verification once a clear peak is found.\"}");
+        put(&o, ",\"afSnapshots\":{\"type\":\"boolean\",\"default\":false,"
+                "\"title\":\"Save AF peak snapshots\",\"help\":\"Blind seek only: save "
+                "candidate peak JPEGs for the WebUI AF Peaks gallery.\"}");
+        put(&o, ",\"afTrigger\":{\"type\":\"string\",\"default\":\"zoom_only\","
+                "\"enum\":[\"zoom_only\",\"pan_tilt_only\",\"ptz\",\"manual\"],"
+                "\"x-enum-titles\":{\"zoom_only\":\"Zoom only\","
+                "\"pan_tilt_only\":\"Pan & tilt only\",\"ptz\":\"Pan, tilt & zoom\","
+                "\"manual\":\"Manual only\"},\"title\":\"Autofocus trigger axes\","
+                "\"help\":\"Which PTZ axes trigger automatic refocus after stopping.\"}");
+        put(&o, ",\"frameWidth\":{\"type\":\"integer\",\"default\":0,"
+                "\"minimum\":0,\"maximum\":2000,\"title\":\"Frame pan travel\","
+                "\"x-unit\":\"steps\",\"help\":\"motorsd only: 1x pan travel in 10 ms "
+                "steps (100 = 1 s, max 2000 so edge moves fit ptzstep; 0 disables).\"}");
+        put(&o, ",\"frameHeight\":{\"type\":\"integer\",\"default\":0,"
+                "\"minimum\":0,\"maximum\":2000,\"title\":\"Frame tilt travel\","
+                "\"x-unit\":\"steps\",\"help\":\"motorsd only: 1x tilt travel in 10 ms "
+                "steps (100 = 1 s, max 2000 so edge moves fit ptzstep; 0 disables).\"}");
     }
     put(&o, "}}");
 

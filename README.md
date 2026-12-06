@@ -71,6 +71,47 @@ chosen at runtime by `ptz.actuator`, behind a small backend vtable
   fast `pan_delay_us` / `tilt_delay_us` let the head run. A move's speed (the
   core's `ptz` command `<verb>:<ms>:<speed>`, 1-100 % of that top rate) scales the
   step rate; the capability line says `speeds=1-100` where it does.
+- `ms32006` drives a pan/tilt head and an IR-cut filter from one MS32006 stepper
+  driver (a TMI8150-family part) on I2C, with the register map the Reolink E340's
+  vendor firmware uses. Pan, tilt, day and night; one axis moves at a time, so there
+  are no diagonals. `/etc/ms32006.conf` describes the chip and the head (`device`,
+  `address`, `pan_travel`, `tilt_travel`, `pan_left`, `tilt_up`, `pan_speed` /
+  `tilt_speed`, `pan_start_speed` / `tilt_start_speed` and `ramp_steps`,
+  `pan_calibrate_speed` / `tilt_calibrate_speed`, `calibrate`, `calibrate_after_steps`,
+  `calibrate_after_idle_ms`, `restore`, `pos_file`, `preset_file`); without it
+  the chip is looked for on `/dev/i2c-2` at 0x10 and no travel is known. A move
+  starts slow and climbs, since a tilt motor lifting the head stalls when started at
+  speed, and runs as short counted segments, so a stop lands within about 250 ms.
+  With a travel known, the position comes from the file the last run wrote when the
+  head came to rest (`/tmp/ms32006.pos`, or a persistent `pos_file`), and moves stop
+  short of the ends; until then the axis moves unclamped and `ptzpos` leaves it out.
+  At open the head is driven into its stops only on a board that sets `calibrate=1`,
+  and only on an axis the saved file does not cover, because repeated stop hits have
+  latched this chip. The count drifts with missed steps, so a board can ask for an
+  axis to be calibrated again once it has turned `calibrate_after_steps` (off by
+  default) and the head has stood still for `calibrate_after_idle_ms` (30 s); the head
+  then goes back to where it stood. A restart of majestic with no saved position
+  calibrates it too. Where a travel is known the head has presets: a preset stores the
+  counted position, in `/etc/ms32006.presets` (or `preset_file`), and a go-to drives
+  pan and then tilt back to it. Preset 1 is home: calibration ends there, and until an
+  operator stores it, home is the middle of the travel. An operator can ask for a
+  calibration at any time (`ptz` command `calibrate`, at `/ptz?move=calibrate`), offered as
+  ` calibrate=1` on the capability line wherever an axis has a travel; the board's
+  `calibrate` key only decides whether the head is calibrated unprompted at open. It
+  covers every axis with a travel, an axis left without a position by a seek that did
+  not finish included, and ends at home. Asked for while the head calibrates by itself,
+  that seek is widened to every axis and ends at home. While any calibration runs the line carries
+  ` calibrating=1`, the pan/tilt verbs and presets answer `unavailable`, `ptzpos` leaves
+  the axes out, and the seek is reported as one move on both axes with its longest
+  time. A stop ends only the one at open: the WebUI sends a stop on every button
+  release. A go-to of the whole pan travel takes longer than
+  `ptz.presetMs`; the head goes on to the preset and reports its own motion.
+  `day` and `night` pulse the filter coil for 300 ms with the motor
+  idle, between two segments of a move in progress, which then goes on. majestic's
+  night mode sends them at each switch. The chip times its steps from a 15 MHz clock the SoC provides; without
+  it the chip answers on the bus and runs nothing, and the backend logs `no 15 MHz
+  reference clock`, reports no motion, and refuses moves until a new start-up finds
+  the chip running.
 
 A camera with two motors on two wires -- a speed dome whose zoom/focus lens and
 pan/tilt base are separate (the HI3516D_N81820 dome: an MS41908M lens on SPI, a
@@ -91,8 +132,10 @@ Pan and tilt go to the head, everything else to the lens, one verb at a time as
 on a single wire (a pan stops a zoom, and the other way round). The capability
 line is one line for both, with ` head=<protocol> headstate=ready|closed` at the
 end. `head` is `none` by default, and a camera that leaves it so is driven
-exactly as before. Today the head can be `pelco-d`; a head on the lens's own
-transport, or beside a lens that already pans, is refused.
+exactly as before. Today the head can be `pelco-d` or `ms32006`; a head on the
+lens's own transport, or beside a lens that already pans, is refused. Day and night
+stay with the lens, except beside an `ms32006` head, which drives the filter coil and
+takes them (below).
 
 Where the lens holds `ptz.port` itself (`visca`), the head goes on its own port,
 `ptz.headPort`: another tty, or `tcp://host:port` for a base whose RS-485 pair
@@ -131,12 +174,24 @@ low once the last byte has left the UART. It is off by default (-1), and a pin
 that cannot be driven leaves the port closed rather than sending into nothing.
 The serial pads themselves are the board's to mux.
 
-A Pelco-D pan/tilt head's own stored positions are reachable through the
-`ptzpreset` command (`set:<n>`, `go:<n>`, `clear:<n>`), offered as
+A pan/tilt head's stored positions (a Pelco-D head's own, or the `ms32006`
+backend's) are reachable through the `ptzpreset` command (`set:<n>`, `go:<n>`, `clear:<n>`), offered as
 ` presets=1-<N>` on the capability line where the pan/tilt motor has them.
 `ptz.presetMax` (default 32; many bases use 33 and up for menu calls, 0 offers
 none) bounds N, and a go-to holds the head for `ptz.presetMs` (default 4000 ms)
 while it travels, ending without a stop so the head is not halted short.
+
+An IR-cut filter whose coil sits behind a motor chip, rather than on SoC pins
+the core drives itself, follows majestic's night mode where its backend sets
+`ircut_follows_night` (`include/actuator.h`). At each switch the core sends
+`daynight:day` or `daynight:night`, and the plugin pulses that verb on the motor
+that carries day/night, if it declares it, before it books the refocus. A head
+that declares it carries day/night itself, operator verbs included; otherwise
+they stay with the lens. Only a motor already open is pulsed, so a switch never
+opens a port. The `ms32006` backend declares it, as `ptz.actuator` or as `ptz.head`.
+The Pelco lenses' `day`/`night` are aux commands to the lens MCU and are sent only
+when an operator asks. Night mode acts only when it
+switches, so an operator's `/ptz?move=day` holds until the next switch.
 
 `ptz.panInvert` / `ptz.tiltInvert` turn the pan/tilt motors the other way, for
 a head mounted so that every arrow moves it backwards even with the picture set
@@ -160,6 +215,82 @@ has not found its home stop yet moves toward it only: away from it nothing bound
 travel, so FAR or the away zoom is refused until a seek has found the origin. The backend logs each axis's position
 at the end of every move (`ms41908: zoom at N of M ...`), which is how a lens's
 travel is measured on the camera.
+
+A board other than the Hi3516A one describes itself in `/etc/ms41908.conf`, one
+`key=value` per line, each at most 1022 characters. Without the file nothing changes.
+A figure in the file takes precedence over the `ptz.lens*` setting for it, and those
+settings still supply anything the file leaves out. The WebUI still shows such a
+setting, so at every open the log names each one set away from its default that the file
+overrides, with both values.
+
+| Key | Default | |
+|---|---|---|
+| `spidev` | `/dev/spidev1.0` | the chip's SPI device |
+| `spi_mode`, `spi_hz` | 0, 5000000 | clock polarity and phase (0..3) and rate; LSB first and chip select high are always set |
+| `hisilicon` | 1 | the Hi3516A pinmux, chip-enable GPIO, VD_FZ GPIO and done interrupt, through `/dev/mem` |
+| `strobe_gpio` | none | with `hisilicon=0`: the sysfs GPIO number of VD_FZ, exported if needed |
+| `zoom_units`, `focus_units` | 4 | PSUM units per counted step (the gear ratio); a burst never exceeds 255 units |
+| `zoom_reverse`, `focus_reverse` | 0 | the motor's direction bit is wired the other way |
+| `zoom_travel`, `focus_travel` | `ptz.lens*Steps` | steps from stop to stop |
+| `zoom_home`, `focus_home` | tele, near | which end the home stop (position 0) is |
+| `zoom_mag` | `ptz.lensZoomMax` | magnification at the tele end |
+| `swap`, `home` | `ptz.lensSwap`, `ptz.lensHome` | as those settings |
+| `stop_clear` | 100 | steps a move stays off the home stop |
+| `wait_stream` | 1 | hold every move until the focus statistic reads |
+| `autofocus` | 1 | 0: book no autofocus pass after a zoom (`/autofocus` still runs one) |
+| `track` | none | zoom-to-focus table, `zoom:focus,...` in steps from the home stops, zoom ascending |
+| `zoom_out_overshoot` | 0 | steps a zoom-out is carried on past where it stops and brought back, to take up the zoom gear's slack; 0 is off |
+
+With a `track` table, focus follows every zoom along the table (straight lines
+between its points, flat past its ends), on the same VD_FZ pulses as the zoom. A
+focus move by hand or by an autofocus pass sets how far off the curve focus sits, and
+later zooms keep that distance. After homing with no saved focus, focus goes onto the
+curve.
+
+Focus moves on the zoom's own pulses, up to one burst of focus steps for each burst
+of zoom steps. Where the curve is steeper than that, focus falls behind while the zoom
+moves and catches up after it stops; on the steep part of a curve the catching up can
+take a few seconds. With `focus_units=20` a focus burst is 12 steps and a zoom burst
+with `zoom_units=16` is 15, so any stretch of the curve that moves focus more than 12
+steps for 15 of zoom lags. A focus command preempts the catching up.
+
+The zoom gear has slack, so after a zoom-out the lens sits more tele than its count,
+while the table was measured approaching each point from the wide side. With
+`zoom_out_overshoot` the end of a zoom-out carries on wide that many steps and comes
+back tele as many, all inside the one move, so the zoom comes to rest approached from
+wide. Set it above the slack. Near the wide end the zoom-out carries on only as far as
+there is room, and a zoom-out that ends at the wide end comes back by nothing. Any
+command while it carries on or comes back ends it where it is. That includes a second
+stop, such as an ONVIF Stop sent after a timed move or a button released after the
+move's deadline has already stopped it. The zoom then keeps its slack, and its count
+stays exact. On a lens whose zoom homes at tele, homing takes the zoom back to where
+the last run left it by driving wide, so that return ends with the same overshoot.
+
+This example is an NT98566 camera with an AN41908 on SPI 1, VD_FZ on GPIO 227 and no
+done signal. The travels, the magnification and the table were measured on its lens,
+the table for a subject 3 m away, approaching each point from the wide side. Its zoom
+gear has about 25 steps of slack, which the overshoot of 40 takes up.
+
+```
+spidev=/dev/spidev1.0
+spi_mode=3
+spi_hz=4000000
+hisilicon=0
+strobe_gpio=227
+zoom_units=16
+focus_units=20
+zoom_reverse=1
+zoom_travel=1044
+focus_travel=1290
+zoom_home=wide
+zoom_mag=1.88
+home=1
+stop_clear=8
+wait_stream=0
+autofocus=0
+track=8:872,158:659,308:450,443:313,593:208,750:133,900:92,1044:67
+zoom_out_overshoot=40
+```
 
 Focus-value support on other SoCs (Ingenic T31 has the metric) widens where the
 plugin is useful.

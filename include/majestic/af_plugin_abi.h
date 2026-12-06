@@ -25,9 +25,19 @@ extern "C" {
 
 // One command per call. The two tokens mirror the legacy plugin_call shape so
 // the same entry can be driven over the TCP:4000 command server unchanged.
-//   cmd = "autofocus", val in { "run", "settle", "status" }
+//   cmd = "autofocus", val in { "run", "settle", "status", "daynight:day",
+//                               "daynight:night" }
 //       run     -> "started" | "restarted" | "busy" | "unavailable"
 //       settle  -> same, run only after the pipeline is quiet
+//       daynight:day, daynight:night -> "booked" | "manual": the core's
+//                  night mode has switched, and which way (set_night_mode;
+//                  not a reload re-asserting the mode it was in). An
+//                  actuator whose IR-cut filter follows night mode
+//                  (Actuator.ircut_follows_night) is sent the matching
+//                  day/night verb, and the plugin books a focus pass for when
+//                  exposure has settled, or does not ("manual": the owner set
+//                  focusMode manual). Sent and not awaited: a plugin that
+//                  predates it answers NULL and the core carries on.
 //       status  -> "idle" | "running" | "done fv=... peak=... mag=... pos=..."
 //                  | "failed: <reason>"
 //       "unavailable" means there is no motor to drive (the focus port is
@@ -44,6 +54,20 @@ extern "C" {
 //       ""        -> "actuator=... port=... speed=... addr=... pulse=...
 //                     state=... verbs=..."  (the capability line)
 //       <verb>    -> "moving <verb>" | "stopped" | "unavailable"
+//       calibrate -> "calibrating" | "unavailable"; NULL from a plugin or head
+//                  that cannot. Drives the pan/tilt head into both mechanical
+//                  stops to re-zero its step count, then to preset 1 (or the
+//                  middle of the travel where 1 is not stored). Send it only
+//                  to a plugin whose capability line carries " calibrate=1".
+//                  Returns at once; "calibrating" also when one is already
+//                  running (no second seek). A "stop" does not cancel one an
+//                  operator asked for: the WebUI sends a stop on every button
+//                  release. While any calibration runs (operator, start-up or
+//                  automatic) the line carries " calibrating=1", other
+//                  pan/tilt verbs answer "unavailable", "ptzpos" leaves the
+//                  axes out, and sdk_ptz_motion() reports the seek as moving
+//                  (axis -1, upper_ms the seek's bound) until it ends.
+//       Tokens a core reads go before the head's (" head=... headstate=...").
 //       An unrecognised verb returns NULL, which the core answers as 400.
 //       <ms> of 0 is the same as none: the default pulse.
 //       <speed> is 1..100, a percentage of the lens's top rate. Send it only
@@ -73,6 +97,14 @@ extern "C" {
 //       without a stop; any other verb, or "stop", takes the head back.
 //       -> "preset set <n>" | "moving to preset <n>" | "preset cleared <n>"
 //          | "unavailable"; NULL when malformed.
+//   cmd = "ptzpos", val = ""
+//       Where the pan/tilt head is: "pan=<p> tilt=<t>", each -1..1 across the
+//       head's travel, right and up positive (the verbs' directions, after the
+//       plugin's own pan/tilt inversion), as "%.4f". An axis the head cannot
+//       vouch for -- one not homed, or with no known travel -- is left out;
+//       neither known is "unknown". Send it only to a plugin whose capability
+//       line carries " position=1". Never moves anything, never blocks.
+//       NULL when val is not empty.
 //   cmd = "zoom", val in { "tele", "wide", "stop" }
 //       The original spelling of three of the ptz verbs, unchanged.
 //       tele/wide -> "zooming" | "unavailable"
@@ -116,7 +148,7 @@ void af_plugin_exit(void);
 bool sdk_get_focus_value(unsigned *fv);
 
 // Publish the lens magnification the plugin's UART reader parsed into the core's
-// cache, which the OSD "%@" token and the /zoom (GET) handler read. Lets the
+// cache, which the OSD "%{zoom}" token and the /zoom (GET) handler read. Lets the
 // board-specific "X<ratio>" parser live in the plugin while a single core cache
 // survives plugin reloads. The core stamps this as just-measured: /zoom's
 // age_ms counts from the call, which is what makes "a zoom is happening" and

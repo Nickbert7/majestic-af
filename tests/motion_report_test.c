@@ -69,7 +69,12 @@ static bool fake_emit(enum PtzVerb v, int speed) {
     last_speed = speed;
     return true;
 }
-static bool fake_has(enum PtzVerb v) { (void)v; return true; }
+// Whether the lens carries day and night (a lens MCU with an ICR does; an
+// MS41908M lens does not).
+static bool lens_daynight = true;
+static bool fake_has(enum PtzVerb v) {
+    return lens_daynight || (v != PTZ_DAY && v != PTZ_NIGHT);
+}
 static int last_steps = -1;
 static bool fake_move_steps(enum PtzVerb v, int steps, int speed) {
     (void)v;
@@ -111,7 +116,13 @@ static bool head_emit(enum PtzVerb v, int speed) {
     head_speed = speed;
     return true;
 }
-static bool head_has(enum PtzVerb v) { return v == PTZ_STOP || ptz_verb_is_pantilt(v); }
+static bool head_ircut = false;   /* the head's chip also drives the IR-cut coil */
+static bool head_has(enum PtzVerb v) {
+    if (head_ircut && (v == PTZ_DAY || v == PTZ_NIGHT)) {
+        return true;
+    }
+    return v == PTZ_STOP || ptz_verb_is_pantilt(v);
+}
 static const char *head_proto(void) { return "pelco-d"; }
 static bool head_line(char *port, size_t n, int *baud, int *addr) {
     snprintf(port, n, "/dev/ttyAMA1");
@@ -123,6 +134,26 @@ static bool head_line(char *port, size_t n, int *baud, int *addr) {
 static int head_presets = 1;   /* the head stores positions (a Pelco-D base) */
 static bool head_preset(enum PtzPresetOp op, int n) { note('P', (int)op * 1000 + n); return true; }
 static bool head_has_presets(void) { return head_presets != 0; }
+
+// A head that calibrates (an ms32006), when the test puts these in its vtable.
+static Actuator head;
+static bool head_can_cal = true, head_cal_ok = true, head_cal_running = false;
+static bool head_can_calibrate(void) { return head_can_cal; }
+static bool head_calibrate(void) {
+    note('C', 0);
+    if (head_cal_ok) {
+        head_cal_running = true;
+    }
+    return head_cal_ok;
+}
+static bool head_calibrating(void) { return head_cal_running; }
+static void head_calibrates(bool on) {
+    head.can_calibrate = on ? head_can_calibrate : NULL;
+    head.calibrate = on ? head_calibrate : NULL;
+    head.calibrating = on ? head_calibrating : NULL;
+    head_can_cal = head_cal_ok = true;
+    head_cal_running = false;
+}
 
 static Actuator head = {
     .name = "pelco",
@@ -164,6 +195,7 @@ void af_note_manual_focus(void) { manual_focuses++; }
 unsigned af_focus_gen(void) { return 0; }
 static volatile int bookings = 0;   /* after-zoom passes booked */
 void af_book_after_zoom(long at_ms, unsigned gen) { (void)at_ms; (void)gen; bookings++; }
+void af_book_after_pt(long at_ms, unsigned gen) { (void)at_ms; (void)gen; }
 static volatile int book_ticks = 0;   /* watchdog ticks that offered a booked pass a start */
 bool af_book_tick(long now) { (void)now; book_ticks++; return false; }
 bool af_alive(void) { return false; }
@@ -562,6 +594,14 @@ TEST a_count_replacing_one_on_its_axis_has_its_own_deadline(void) {
 
 static bool fake_frame(int *w, int *h) { *w = 134; *h = 62; return true; }
 static bool no_frame(int *w, int *h) { *w = *h = 0; return false; }
+static bool pos_tilt_known = true;
+static bool fake_position(double *pan, double *tilt, bool *pk, bool *tk) {
+    *pan = 0.25;
+    *tilt = -0.5;
+    *pk = true;
+    *tk = pos_tilt_known;
+    return true;
+}
 
 // frame= is offered only by a motor that counts its steps and knows how many
 // make a frame.
@@ -582,6 +622,41 @@ TEST the_frame_is_offered_only_where_it_is_known(void) {
     PASS();
 }
 
+// position= is offered only by a motor that can say where it is, and what it
+// says is in the verbs' directions: an inverted axis reads the other way.
+TEST the_position_is_offered_where_the_motor_can_say(void) {
+    char caps[PTZ_CAPS_MAX];
+    start(true);
+    fake.position = NULL;
+    ASSERT_EQ(NULL, strstr(motion_describe(caps, sizeof caps), " position="));
+    double pan = 9, tilt = 9;
+    bool pk = true, tk = true;
+    ASSERT_FALSE(motion_position(&pan, &tilt, &pk, &tk));
+    ASSERT(!pk && !tk);
+
+    fake.position = fake_position;
+    ASSERT(strstr(motion_describe(caps, sizeof caps), " position=1"));
+    ASSERT(motion_position(&pan, &tilt, &pk, &tk));
+    ASSERT(pk && tk);
+    ASSERT_IN_RANGE(0.25, pan, 1e-9);
+    ASSERT_IN_RANGE(-0.5, tilt, 1e-9);
+    pos_tilt_known = false;
+    ASSERT(motion_position(&pan, &tilt, &pk, &tk));
+    ASSERT(pk && !tk);
+    pos_tilt_known = true;
+    stop();
+
+    cfg_pan_invert = true;   // read at start
+    start(true);
+    ASSERT(motion_position(&pan, &tilt, &pk, &tk));
+    ASSERT_IN_RANGE(-0.25, pan, 1e-9);
+    ASSERT_IN_RANGE(-0.5, tilt, 1e-9);   // tilt not inverted
+    stop();
+    cfg_pan_invert = false;
+    fake.position = NULL;
+    PASS();
+}
+
 // ---- a lens and a head together -------------------------------------------
 
 static void start_with_head(bool lens_reports) {
@@ -591,7 +666,11 @@ static void start_with_head(bool lens_reports) {
 }
 
 static void stop_with_head(void) {
+    head_calibrates(false);
     head_stop_fails = false;
+    lens_daynight = true;
+    head_ircut = false;
+    head.ircut_follows_night = false;
     stop();
     use_head = false;
     head_opens = true;
@@ -963,12 +1042,267 @@ TEST a_head_on_the_port_is_not_said_twice(void) {
     PASS();
 }
 
+static void *pulse_worker(void *arg) {
+    long *out = (long *)arg;
+    *out = motion_engine_pulse(1, 300);
+    return NULL;
+}
+
+TEST an_engine_pulse_reports_focus_motion_and_ends(void) {
+    start(false);
+    ASSERT(motion_can_pulse_focus());
+    ASSERT_EQ(60, motion_engine_pulse(-1, 60));
+    ASSERT_EQ(2, reports());
+    ASSERT_EQ(1, rep[0].moving);
+    ASSERT_EQ(PTZ_AXIS_FOCUS, rep[0].axis);
+    ASSERT_EQ(0, rep[1].moving);
+    ASSERT_EQ(PTZ_AXIS_FOCUS, rep[1].axis);
+    stop();
+    PASS();
+}
+
+TEST a_manual_move_preempts_an_in_flight_pulse(void) {
+    start(false);
+    long pulse_res = 0;
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, pulse_worker, &pulse_res));
+    sleep_ms(40);
+    ASSERT(motion_move(PTZ_LEFT, 100));
+    pthread_join(th, NULL);
+    ASSERT(pulse_res < 0);
+    ASSERT(motion_halt());
+    const int n = reports();
+    ASSERT(n >= 2);
+    ASSERT_EQ(0, rep[n - 1].moving);
+    stop();
+    PASS();
+}
+
+// ---- the IR-cut filter following night mode -------------------------------
+
+// A lens whose day/night verbs are aux commands to its own MCU -- every lens
+// backend there is -- is not sent them at a night-mode switch: only a motor
+// that declares its filter follows night mode is.
+TEST night_mode_leaves_a_lens_that_does_not_declare_it_alone(void) {
+    start(false);   /* the fake lens carries every verb, day and night too */
+    ASSERT_FALSE(motion_follow_night(true));
+    ASSERT_FALSE(motion_follow_night(false));
+    ASSERT_EQ(0, ev_n);
+    stop();
+    PASS();
+}
+
+TEST night_mode_pulses_the_filter_where_the_lens_declares_it(void) {
+    start(false);
+    fake.ircut_follows_night = true;
+    ASSERT(motion_follow_night(true));
+    ASSERT(motion_follow_night(false));
+    ASSERT_EQ(2, ev_n);
+    ASSERT(event(0, 'L', PTZ_NIGHT));
+    ASSERT(event(1, 'L', PTZ_DAY));
+    fake.ircut_follows_night = false;
+    stop();
+    PASS();
+}
+
+// The E340's filter coil is on the pan/tilt head's chip: the pulse goes to
+// the head, the lens gets nothing, and a pan in progress is not stopped.
+TEST night_mode_pulses_the_heads_filter_and_stops_nothing(void) {
+    start_with_head(false);
+    head_ircut = true;
+    head.ircut_follows_night = true;
+    ASSERT(motion_move(PTZ_LEFT, 1000));
+    ASSERT(event(0, 'H', PTZ_LEFT));
+    ASSERT(motion_follow_night(true));
+    ASSERT_EQ(2, ev_n);
+    ASSERT(event(1, 'H', PTZ_NIGHT));
+    ASSERT(motion_halt());
+    ASSERT(motion_follow_night(false));
+    ASSERT(event(ev_n - 1, 'H', PTZ_DAY));
+    for (int i = 0; i < ev_n; i++) {
+        ASSERT(ev[i].who != 'L' || (ev[i].v != PTZ_DAY && ev[i].v != PTZ_NIGHT));
+    }
+    stop_with_head();
+    PASS();
+}
+
+// The capability line says when night mode moves the filter, so a page can
+// tell a filter on a motor chip from one with no pins at all.
+TEST the_line_says_when_night_mode_moves_the_filter(void) {
+    char caps[PTZ_CAPS_MAX];
+    start(false);
+    ASSERT_EQ(NULL, strstr(motion_describe(caps, sizeof caps), "ircut="));
+    fake.ircut_follows_night = true;
+    ASSERT(strstr(motion_describe(caps, sizeof caps), " ircut=night"));
+    fake.ircut_follows_night = false;
+    stop();
+
+    start_with_head(false);
+    head_ircut = true;
+    head.ircut_follows_night = true;
+    motion_describe(caps, sizeof caps);
+    const char *ir = strstr(caps, " ircut=night");
+    ASSERT(ir);
+    ASSERT(ir < strstr(caps, " head="));   /* before the head's tokens */
+    stop_with_head();
+    PASS();
+}
+
+// A head that declares the flag but has not opened takes no pulse.
+TEST night_mode_skips_a_head_that_is_not_open(void) {
+    use_head = true;
+    head_opens = false;
+    head_ircut = true;
+    head.ircut_follows_night = true;
+    start(false);
+    ASSERT_FALSE(motion_follow_night(true));
+    ASSERT_EQ(0, ev_n);
+    stop_with_head();
+    PASS();
+}
+
+// A head that declares it carries day/night for the operator too: the
+// filter has one owner, whichever way it is asked to move.
+TEST an_operators_day_goes_to_a_head_that_owns_the_filter(void) {
+    start_with_head(false);
+    head_ircut = true;
+    head.ircut_follows_night = true;
+    ASSERT(motion_move(PTZ_DAY, 200));
+    ASSERT(event(0, 'H', PTZ_DAY));
+    stop_with_head();
+
+    /* Without the declaration, day/night are the lens's ICR as before. */
+    start_with_head(false);
+    head_ircut = true;
+    ASSERT(motion_move(PTZ_NIGHT, 200));
+    ASSERT(event(0, 'L', PTZ_NIGHT));
+    stop_with_head();
+    PASS();
+}
+
+// Whether the capability line's verbs= list names `verb`.
+static bool offers(const char *caps, const char *verb) {
+    const char *v = strstr(caps, " verbs=");
+    if (!v) return false;
+    v += 7;
+    size_t n = strlen(verb), len = strcspn(v, " ");
+    for (const char *p = v; p < v + len;) {
+        size_t w = strcspn(p, ", ");
+        if (w == n && !strncmp(p, verb, n)) return true;
+        p += w + 1;
+    }
+    return false;
+}
+
+// A lens with no day or night of its own beside a head that owns the filter:
+// the line offers both, an operator's verbs and night mode's switch reach the
+// head, and zoom stays with the lens.
+TEST a_lens_without_day_and_night_leaves_them_to_the_head(void) {
+    char caps[PTZ_CAPS_MAX];
+    lens_daynight = false;
+    start_with_head(true);
+    head_ircut = true;
+    head.ircut_follows_night = true;
+    motion_describe(caps, sizeof caps);
+    ASSERT(offers(caps, "day"));
+    ASSERT(offers(caps, "night"));
+    ASSERT(offers(caps, "tele"));
+    ASSERT(motion_move(PTZ_NIGHT, 200));
+    ASSERT(event(0, 'H', PTZ_NIGHT));
+    ASSERT(motion_follow_night(false));
+    ASSERT(event(ev_n - 1, 'H', PTZ_DAY));
+    ASSERT(motion_move(PTZ_TELE, 200));
+    ASSERT(event(ev_n - 1, 'L', PTZ_TELE));
+    stop_with_head();
+
+    /* The same head without the declaration: nothing carries them. */
+    lens_daynight = false;
+    start_with_head(true);
+    head_ircut = true;
+    motion_describe(caps, sizeof caps);
+    ASSERT_FALSE(offers(caps, "day"));
+    ASSERT_FALSE(motion_move(PTZ_NIGHT, 200));
+    stop_with_head();
+    PASS();
+}
+
+// A calibration is offered where the pan/tilt motor can be asked for one, and
+// said to run while it does, both before the head's own tokens.
+TEST calibration_is_offered_before_the_heads_tokens(void) {
+    char caps[PTZ_CAPS_MAX];
+    start_with_head(false);
+    ASSERT_EQ(NULL, strstr(motion_describe(caps, sizeof caps), "calibrat"));
+    head_calibrates(true);
+    ASSERT(strstr(motion_describe(caps, sizeof caps),
+                  " presets=1-32 calibrate=1 head=pelco-d headstate=ready"));
+    head_cal_running = true;
+    ASSERT(strstr(motion_describe(caps, sizeof caps),
+                  " presets=1-32 calibrate=1 calibrating=1 head=pelco-d headstate=ready"));
+    head_can_cal = false;
+    head_cal_running = false;
+    ASSERT_EQ(NULL, strstr(motion_describe(caps, sizeof caps), "calibrat"));
+    stop_with_head();
+    PASS();
+}
+
+// The request reaches the head that carries pan and tilt, after the other
+// motor's move is stopped and a focus pass is preempted. Nothing holds the
+// wire for it: the head refuses other verbs itself while it seeks.
+TEST a_calibration_goes_to_the_head(void) {
+    start_with_head(false);
+    ASSERT_EQ(MOTION_CALIBRATE_NONE, motion_calibrate());   // the head has none
+    ASSERT_EQ(0, ev_n);
+    head_calibrates(true);
+    ASSERT(motion_move(PTZ_TELE, 1000));
+    int before = preempts;
+    ASSERT_EQ(MOTION_CALIBRATE_RUNNING, motion_calibrate());
+    ASSERT(preempts > before);
+    ASSERT(event(1, 'L', PTZ_STOP));   // the zoom stopped first
+    ASSERT(event(2, 'C', 0));
+    ASSERT_FALSE(motion_manual_active());
+    head_cal_ok = false;   // the head's chip is not working
+    ASSERT_EQ(MOTION_CALIBRATE_UNAVAILABLE, motion_calibrate());
+    head_can_cal = false;
+    ASSERT_EQ(MOTION_CALIBRATE_NONE, motion_calibrate());
+    stop_with_head();
+
+    use_head = true;   // a head that will not open, but could calibrate
+    head_opens = false;
+    start(false);
+    head_calibrates(true);
+    ASSERT_EQ(MOTION_CALIBRATE_UNAVAILABLE, motion_calibrate());
+    for (int i = 0; i < ev_n; i++) {
+        ASSERT(ev[i].who != 'C');
+    }
+    stop_with_head();
+
+    start(false);   // no head, and a lens that cannot calibrate
+    ASSERT_EQ(MOTION_CALIBRATE_NONE, motion_calibrate());
+    stop();
+    PASS();
+}
+
+// A night-mode switch never opens a port: with the motor shut (ptz.enabled
+// off leaves it so), nothing is pulsed and nothing is opened.
+TEST night_mode_opens_nothing(void) {
+    ev_n = 0;
+    fake.ircut_follows_night = true;
+    ASSERT_FALSE(motion_is_open());
+    ASSERT_FALSE(motion_follow_night(true));
+    ASSERT_FALSE(motion_is_open());
+    ASSERT_EQ(0, ev_n);
+    fake.ircut_follows_night = false;
+    PASS();
+}
+
 SUITE(motion_report_suite) {
     RUN_TEST(a_move_is_reported_once_and_its_deadline_ends_it);
     RUN_TEST(a_stop_ends_it_and_a_new_axis_is_one_move);
     RUN_TEST(a_focus_nudge_is_reported_on_the_focus_axis);
     RUN_TEST(a_move_the_motor_refuses_leaves_autofocus_alone);
     RUN_TEST(an_autofocus_drive_is_reported_on_the_focus_axis);
+    RUN_TEST(an_engine_pulse_reports_focus_motion_and_ends);
+    RUN_TEST(a_manual_move_preempts_an_in_flight_pulse);
     RUN_TEST(a_drive_cut_short_by_closing_is_ended);
     RUN_TEST(a_takeover_mid_pass_leaves_no_focus_report_behind);
     RUN_TEST(a_lens_settling_after_a_zoom_is_focus_moving);
@@ -983,6 +1317,7 @@ SUITE(motion_report_suite) {
     RUN_TEST(two_counts_together_get_the_time_of_both);
     RUN_TEST(a_count_replacing_one_on_its_axis_has_its_own_deadline);
     RUN_TEST(the_frame_is_offered_only_where_it_is_known);
+    RUN_TEST(the_position_is_offered_where_the_motor_can_say);
     RUN_TEST(a_step_deadline_follows_the_actuators_step_time);
     RUN_TEST(no_head_no_head_token);
     RUN_TEST(a_head_on_its_own_port_is_reported_after_the_lens_line);
@@ -1004,6 +1339,16 @@ SUITE(motion_report_suite) {
     RUN_TEST(presets_are_offered_only_where_they_exist);
     RUN_TEST(the_head_moving_stops_a_focus_drive_first);
     RUN_TEST(a_booked_pass_waits_out_a_go_to);
+    RUN_TEST(night_mode_leaves_a_lens_that_does_not_declare_it_alone);
+    RUN_TEST(night_mode_pulses_the_filter_where_the_lens_declares_it);
+    RUN_TEST(night_mode_pulses_the_heads_filter_and_stops_nothing);
+    RUN_TEST(the_line_says_when_night_mode_moves_the_filter);
+    RUN_TEST(night_mode_skips_a_head_that_is_not_open);
+    RUN_TEST(an_operators_day_goes_to_a_head_that_owns_the_filter);
+    RUN_TEST(a_lens_without_day_and_night_leaves_them_to_the_head);
+    RUN_TEST(night_mode_opens_nothing);
+    RUN_TEST(calibration_is_offered_before_the_heads_tokens);
+    RUN_TEST(a_calibration_goes_to_the_head);
 }
 
 GREATEST_MAIN_DEFS();

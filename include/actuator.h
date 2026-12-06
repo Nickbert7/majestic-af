@@ -4,10 +4,11 @@
 // press/release deadlines, manual-preempts-search, the after-zoom focus booking,
 // the teardown order — and an Actuator owns the part that is not: how a verb
 // becomes motion, over what wire, and where (if anywhere) magnification comes
-// from. Four exist: `act_uart` (the Pelco/XiongMai byte-frame path over a tty,
+// from. Five exist: `act_uart` (the Pelco/XiongMai byte-frame path over a tty,
 // proto.c), `act_visca` (a Sony VISCA lens MCU over a tty), `act_ms41908` (the
-// MS41908M SPI stepper on these Xiongmai boards) and `act_gpiostep` (a pan/tilt
-// head of two GPIO steppers, through gpiostep.ko).
+// MS41908M SPI stepper on these Xiongmai boards), `act_gpiostep` (a pan/tilt
+// head of two GPIO steppers, through gpiostep.ko) and `act_ms32006` (a pan/tilt
+// head and an IR-cut filter coil on an MS32006 I2C stepper driver).
 //
 // Locking contract — the reason a stepper fits behind the same policy as a Pelco
 // wire. emit() is called by motion.c with its policy mutex (mo_mu) held and MUST
@@ -65,6 +66,12 @@ typedef struct Actuator {
     // does the capability line offer `frame=WxH`, so a client can centre a
     // point of the picture with one counted move per axis. NON-BLOCKING.
     bool (*frame_steps)(int *w, int *h);
+    // Optional: where the pan/tilt head is, each axis -1..1 across its travel,
+    // right and up positive (the verbs' own directions), and which of the two
+    // it can vouch for: an axis not homed, or with no known travel, is not
+    // known. False when neither is. Only where this is set does the capability
+    // line offer `position=1`, so a core can ask (`ptzpos`). NON-BLOCKING.
+    bool (*position)(double *pan, double *tilt, bool *pan_known, bool *tilt_known);
     // Optional: the head's own stored positions (Pelco-D presets 1..255: set, go,
     // clear). NON-BLOCKING, like emit: it puts the frame on the wire and returns;
     // a go-to then moves the head by itself, for as long as it takes. False if the
@@ -73,6 +80,18 @@ typedef struct Actuator {
     // not); NULL for a backend with no stored positions.
     bool (*preset)(enum PtzPresetOp op, int n);
     bool (*has_presets)(void);
+    // Optional: a calibration an operator asks for, which drives the pan/tilt
+    // head into its mechanical stops to take its step count from them again
+    // and leaves it at home. can_calibrate says whether this head can be asked
+    // at all, from what the board says of it, also while it is not open: only
+    // then does the capability line offer `calibrate=1`. calibrate starts one
+    // and returns at once; true when one started or was already running,
+    // false when the motor is not working. calibrating is true while any
+    // calibration runs, whoever started it, and puts `calibrating=1` on the
+    // line. All three NON-BLOCKING; NULL for a backend that cannot calibrate.
+    bool (*can_calibrate)(void);
+    bool (*calibrate)(void);
+    bool (*calibrating)(void);
     // Does this actuator carry the verb at all? (The MS41908M lens has no
     // pan/tilt and no ICR, so it carries only stop/near/far/tele/wide.)
     bool (*has)(enum PtzVerb v);
@@ -147,6 +166,15 @@ typedef struct Actuator {
     // own whatever ptz.focusMode says, so the two never fight over the lens. An
     // explicit /autofocus request still runs one.
     bool own_focus;
+    // True when this actuator's day/night verbs move the camera's IR-cut
+    // filter -- a coil behind a motor chip rather than on SoC pins the core
+    // drives itself. The core's automatic night mode then pulses it at every
+    // switch (motion_follow_night). On a head (ptz.head) it is also what
+    // routes day/night to the head at all, operator verbs included: without
+    // it they stay with the lens. False on a lens whose day/night verbs are
+    // aux commands to its own MCU (the Pelco lenses): those keep getting them
+    // only when an operator asks.
+    bool ircut_follows_night;
     // End every zoom-out with a short zoom-in: carry the zoom-out on this long past the stop,
     // then zoom in for as long. A lens MCU that sets focus from its own zoom count leaves it
     // well off after a zoom-out, the zoom gear's slack putting the lens short of that count;
@@ -170,6 +198,9 @@ typedef struct Actuator {
     // The way focus last moved: +1 FAR, -1 NEAR, 0 not known. The gear slack sits on the other
     // side, so returning to a position means arriving this way (af3 parks on its start with it).
     int (*focus_last_dir)(void);
+    // Optional hardware-timed focus pulse (dir: -1 NEAR, +1 FAR, ms > 0), blocking until
+    // completion or preemption. Returns ms driven, or <0 on error / preemption.
+    long (*focus_ms)(int dir, unsigned ms);
 } Actuator;
 
 // One value ptz.actuator may take, and the word the settings page
@@ -191,7 +222,7 @@ const ActuatorChoice *actuator_choice(unsigned i);
 const Actuator *actuator_select(const char *name);
 
 // True when `name` is a known actuator on a transport other than the UART
-// backend's (ms41908, gpiostep): only then is the tty the head's, never the lens's.
+// backend's (ms41908, gpiostep, ms32006): only then is the tty the head's, never the lens's.
 // An unknown or empty name is the UART family's, as actuator_select resolves it.
 bool actuator_names_other(const char *name);
 
@@ -202,11 +233,11 @@ bool actuator_names_other(const char *name);
 //
 // NULL -- no head, and the camera is driven exactly as before -- for "none",
 // empty, unknown, the lens's own backend (one transport cannot be both: the UART
-// backend has one tty), a lens on ptz.port itself (VISCA) unless the head has a
-// port of its own (`own_port`: ptz.headPort is set), or a lens that already pans
-// (it would have two owners). For the refusals, `why` (if given) says which, for
-// the caller to log; it is NULL when no head was asked for. Pure, so the schema
-// test can link it.
+// backend has one tty), the UART head beside a lens on ptz.port itself (VISCA)
+// unless the head has a port of its own (`own_port`: ptz.headPort is set), or
+// a lens that already pans (it would have two owners). For the refusals, `why`
+// (if given) says which, for the caller to log; it is NULL when no head was
+// asked for. Pure, so the schema test can link it.
 const Actuator *actuator_select_head(const char *name, const Actuator *lens,
                                      bool own_port, const char **why);
 
